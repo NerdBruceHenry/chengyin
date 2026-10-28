@@ -3,7 +3,7 @@
  * 手机直接连 archive.org / Jamendo / LRCLIB（都支持跨域），不需要 PC。
  * 下载的歌存在 Cache Storage，离线可播；歌曲信息通过 Media Session 交给系统，CarPlay / 锁屏可以显示和控制。
  */
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const TRACK_CACHE = 'cy-tracks-v1';
 
 /* ---------------- 工具 ---------------- */
@@ -656,7 +656,7 @@ function restoreState() {
  * 下载的歌用固定的本站地址当缓存的 key（pc/track/格式/id），电脑换了 IP 也不影响已下载的歌。 */
 const pc = Object.assign({ host: '', token: '', server: '', albums: [], fmt: 'flac', at: 0 }, load('cy.pc', {}));
 const savePc = () => save('cy.pc', pc);
-const PCS = { conn: 'idle', err: '', q: '', busy: false, tried: 0 }; // conn: idle / loading / ok / off
+const PCS = { conn: 'idle', err: '', q: '', busy: false, tried: 0, mode: null }; // conn: idle / loading / ok / off
 const PC_LOSSY = ['MP3', 'OGG', 'OPUS'];
 
 function pcBase() {
@@ -753,28 +753,74 @@ function albumState(a) {
   return { saved, busy, all: saved === a.tracks.length };
 }
 
+function pcArtists(albums) {
+  const map = new Map();
+  for (const a of albums) {
+    if (!map.has(a.artist)) map.set(a.artist, { name: a.artist, albums: [] });
+    map.get(a.artist).albums.push(a);
+  }
+  return [...map.values()].map(x => {
+    x.albums.sort((p, q) => q.tracks.length - p.tracks.length);
+    x.tracks = x.albums.flatMap(a => a.tracks);
+    x.cover = pcArtistCoverURL(x.name);
+    return x;
+  }).sort((p, q) => (p.name === '未知艺术家') - (q.name === '未知艺术家') || p.name.localeCompare(q.name, 'zh-Hans-CN'));
+}
+function hashName(s) { let h = 2166136261; for (const c of s) { h ^= c.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; } return h.toString(36); }
+const pcArtistCoverURL = name => new URL(`pc/cover/artist-${hashName(name)}`, location.href).href + `?src=${enc(`${pcBase()}/api/artist-cover?a=${enc(name)}&t=${enc(pc.token)}`)}`;
+const tracksState = tracks => {
+  const saved = tracks.filter(t => lib.saved[t.url]).length;
+  return { saved, busy: tracks.some(t => t.url in DL.prog), all: saved === tracks.length };
+};
+const pcSize = tracks => tracks.filter(t => !lib.saved[t.url]).reduce((x, t) => x + (t.size || 0), 0);
+
+function pcDownloadMany(albums, label) {
+  const todo = albums.filter(a => !albumState(a).all);
+  const size = todo.reduce((s, a) => s + pcSize(a.tracks), 0);
+  const free = storage.quota ? storage.quota - storage.usage : 0;
+  if (!todo.length) return toast('都已经下载好了');
+  if (free && size > free * 0.9) return toast(`空间不够：需要 ${fmtMB(size)}，手机上还能用 ${fmtMB(free)}`, true);
+  if (!confirm(`下载${label} ${todo.length} 张专辑，大约 ${fmtMB(size)}？\n下载时请保持澄音在前台、连着家里的 Wi-Fi。`)) return;
+  todo.forEach(a => queueDownload(a, a.tracks, true));
+  toast(`开始下载 ${todo.length} 张专辑`);
+}
+
+function albumCards(list, showArtist) {
+  return list.map((a, i) => {
+    const st = albumState(a);
+    return `<div class="card" data-i="${i}"><div class="cover"><div class="ph">${IC.note}</div><img loading="lazy" src="${esc(a.cover)}" onerror="this.remove()">
+      ${st.all ? `<span class="badge-ok">${IC.check}</span>` : ''}</div>
+      <div class="ct">${esc(a.title)}</div><div class="cs">${showArtist ? esc(a.artist) + ' · ' : ''}${st.all ? '已下载' : st.busy ? '下载中…' : st.saved ? `${st.saved}/${a.tracks.length} 首` : `${a.tracks.length} 首 · ${fmtMB(a.tracks.reduce((s, t) => s + (t.size || 0), 0))}`}</div></div>`;
+  }).join('');
+}
+
 function renderPc(v) {
   header('我的曲库');
   if (!pc.token) return renderPcPair(v);
+  if (!PCS.mode) { try { PCS.mode = localStorage.getItem('cy.pcMode') || 'artist'; } catch { PCS.mode = 'artist'; } }
   const albums = pcAlbums();
   const q = PCS.q.toLowerCase();
-  const shown = q ? albums.filter(a => (a.title + ' ' + a.artist).toLowerCase().includes(q)) : albums;
+  const shown = q ? albums.filter(a => (a.title + ' ' + a.artist + ' ' + a.tracks.map(t => t.title).join(' ')).toLowerCase().includes(q)) : albums;
   const todo = albums.filter(a => !albumState(a).all);
-  const todoSize = todo.reduce((s, a) => s + a.tracks.filter(t => !lib.saved[t.url]).reduce((x, t) => x + (t.size || 0), 0), 0);
+  const todoSize = todo.reduce((s, a) => s + pcSize(a.tracks), 0);
   const free = storage.quota ? storage.quota - storage.usage : 0;
+  const artists = pcArtists(shown);
   v.innerHTML = `
     <div class="pc-status" id="pcStatus"></div>
-    ${albums.length ? `<div class="search">${IC.search}<input id="pq" type="search" placeholder="搜索专辑 / 艺人" value="${esc(PCS.q)}"></div>
+    ${albums.length ? `<div class="search">${IC.search}<input id="pq" type="search" placeholder="搜索歌手 / 专辑 / 歌名" value="${esc(PCS.q)}"></div>
+    <div class="seg" id="pMode"><button data-m="artist" class="${PCS.mode === 'artist' ? 'on' : ''}">歌手 ${pcArtists(albums).length}</button><button data-m="album" class="${PCS.mode === 'album' ? 'on' : ''}">专辑 ${albums.length}</button></div>
     <div class="actions" style="margin-top:0">
       <button class="btn primary" id="pAll" ${todo.length && PCS.conn === 'ok' ? '' : 'disabled'}>${IC.download}${todo.length ? `全部下载 ${fmtMB(todoSize)}` : '已全部下载'}</button>
       <button class="btn" id="pRef">刷新</button></div>
     ${free ? `<p class="sub" style="margin:-4px 2px 12px">手机上澄音还能用 ${fmtMB(free)} · 格式：${pc.fmt === 'aac' ? 'AAC 256' : '16/44.1 FLAC'}（在电脑上改）</p>` : ''}
-    <div class="grid" id="pg">${shown.map((a, i) => {
-      const st = albumState(a);
-      return `<div class="card" data-i="${albums.indexOf(a)}"><div class="cover"><div class="ph">${IC.note}</div><img loading="lazy" src="${esc(a.cover)}" onerror="this.remove()">
-        ${st.all ? `<span class="badge-ok">${IC.check}</span>` : ''}</div>
-        <div class="ct">${esc(a.title)}</div><div class="cs">${esc(a.artist)} · ${st.all ? '已下载' : st.busy ? '下载中…' : st.saved ? `${st.saved}/${a.tracks.length} 首` : `${a.tracks.length} 首 · ${fmtMB(a.tracks.reduce((s, t) => s + (t.size || 0), 0))}`}</div></div>`;
-    }).join('')}</div>`
+    ${PCS.mode === 'artist'
+      ? `<div class="grid artists" id="pa">${artists.map((x, i) => {
+        const st = tracksState(x.tracks);
+        return `<div class="card" data-a="${i}"><div class="cover round"><div class="ph">${IC.note}</div><img loading="lazy" src="${esc(x.cover)}" onerror="this.remove()">
+          ${st.all ? `<span class="badge-ok">${IC.check}</span>` : ''}</div>
+          <div class="ct">${esc(x.name)}</div><div class="cs">${x.albums.length} 张专辑 · ${x.tracks.length} 首${st.all ? ' · 已下载' : st.saved ? ` · 已下 ${st.saved}` : ''}</div></div>`;
+      }).join('')}</div>`
+      : `<div class="grid" id="pg">${albumCards(shown, true)}</div>`}`
     : PCS.conn === 'ok' ? `<div class="empty"><b>电脑上的曲库是空的</b>先在电脑上的澄音里用「导入」加点歌</div>` : ''}
     <div class="group" style="margin-top:22px"><div class="item"><div class="l">已配对：${esc(pc.server || '电脑')}<small>地址 ${esc(pc.host)}</small></div>
       <button class="btn danger" id="pUnpair">解除配对</button></div></div>`;
@@ -782,21 +828,45 @@ function renderPc(v) {
   const qi = $('#pq', v);
   if (qi) qi.onkeydown = e => { if (e.key === 'Enter') { qi.blur(); PCS.q = qi.value.trim(); render(); } };
   if (qi) qi.onsearch = () => { PCS.q = qi.value.trim(); render(); };
+  const mode = $('#pMode', v);
+  if (mode) mode.onclick = e => { const b = e.target.closest('[data-m]'); if (!b) return; PCS.mode = b.dataset.m; try { localStorage.setItem('cy.pcMode', PCS.mode); } catch { /* 忽略 */ } render(true); };
   const g = $('#pg', v);
-  if (g) g.onclick = e => { const c = e.target.closest('.card'); if (c) push({ ...albums[+c.dataset.i] }); };
+  if (g) g.onclick = e => { const c = e.target.closest('.card'); if (c) push({ ...shown[+c.dataset.i] }); };
+  const ga = $('#pa', v);
+  if (ga) ga.onclick = e => { const c = e.target.closest('.card'); if (c) push({ kind: 'pcArtist', name: artists[+c.dataset.a].name }); };
   const all = $('#pAll', v);
-  if (all) all.onclick = () => {
-    if (free && todoSize > free * 0.9) return toast(`空间不够：需要 ${fmtMB(todoSize)}，手机上还能用 ${fmtMB(free)}`, true);
-    if (!confirm(`下载 ${todo.length} 张专辑，大约 ${fmtMB(todoSize)}？\n下载时请保持澄音在前台、连着家里的 Wi-Fi。`)) return;
-    todo.forEach(a => queueDownload(a, a.tracks, true));
-    toast(`开始下载 ${todo.length} 张专辑`);
-  };
+  if (all) all.onclick = () => pcDownloadMany(albums, '全部');
   const ref = $('#pRef', v); if (ref) ref.onclick = () => pcRefresh(true);
   $('#pUnpair', v).onclick = () => {
     if (!confirm('解除配对？已经下载到手机的歌不会删除。')) return;
     pc.token = ''; pc.albums = []; savePc(); render();
   };
   pcRefresh();
+}
+
+function renderPcArtist(v, page) {
+  const x = pcArtists(pcAlbums()).find(a => a.name === page.name);
+  if (!x) { v.innerHTML = '<div class="empty"><b>电脑曲库里没有这位歌手了</b></div>'; return; }
+  const st = tracksState(x.tracks);
+  const size = pcSize(x.tracks);
+  v.innerHTML = `
+    <div class="album-head">
+      <img class="album-cover round" src="${esc(x.cover)}" onerror="this.style.visibility='hidden'">
+      <h2>${esc(x.name)}</h2>
+      <div class="facts">${x.albums.length} 张专辑 · ${x.tracks.length} 首 · ${fmtTime(x.tracks.reduce((s, t) => s + (t.duration || 0), 0))}${st.saved ? ` · 已下载 ${st.saved} 首` : ''}</div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" id="xp">${IC.play}播放全部</button>
+      <button class="btn" id="xs">随机播放</button>
+    </div>
+    <div class="actions" style="margin-top:0">
+      <button class="btn" id="xd" ${st.all || st.busy ? 'disabled' : ''} style="flex:1">${IC.download}${st.all ? '已全部下载' : st.busy ? '下载中…' : `下载全部 ${fmtMB(size)}`}</button>
+    </div>
+    <div class="grid" id="xg">${albumCards(x.albums, false)}</div>`;
+  $('#xp', v).onclick = () => playTracks(x.tracks, 0);
+  $('#xs', v).onclick = () => playTracks([...x.tracks].sort(() => Math.random() - .5), 0);
+  $('#xd', v).onclick = () => { pcDownloadMany(x.albums, ` ${x.name} 的`); render(); };
+  $('#xg', v).onclick = e => { const c = e.target.closest('.card'); if (c) push({ ...x.albums[+c.dataset.i] }); };
 }
 
 function drawPcStatus() {
@@ -899,7 +969,7 @@ function render(scrollTop) {
   const v = $('#view');
   if (scrollTop) v.scrollTop = 0;
   const page = S.stack[S.stack.length - 1];
-  if (page) { header('', true); return renderAlbum(v, page); }
+  if (page) { header('', true); return page.kind === 'pcArtist' ? renderPcArtist(v, page) : renderAlbum(v, page); }
   ({ discover: renderDiscover, pc: renderPc, saved: renderSaved, queue: renderQueue, settings: renderSettings })[S.tab](v);
 }
 
@@ -1155,7 +1225,8 @@ function markRows() {
 function refreshDownloadUI() {
   markRows();
   const page = S.stack[S.stack.length - 1];
-  if (page && !page.loading) updateAlbumDownload(page);
+  if (page && page.kind === 'pcArtist') { if (!refreshDownloadUI.a) refreshDownloadUI.a = setTimeout(() => { refreshDownloadUI.a = 0; const top = S.stack[S.stack.length - 1]; if (top && top.kind === 'pcArtist') render(); }, 800); }
+  else if (page && !page.loading) updateAlbumDownload(page);
   if (S.tab === 'saved' && !S.stack.length) render();
   if (S.tab === 'pc' && !S.stack.length && !refreshDownloadUI.t) refreshDownloadUI.t = setTimeout(() => { refreshDownloadUI.t = 0; if (S.tab === 'pc' && !S.stack.length) render(); }, 800);
 }
