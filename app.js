@@ -3,7 +3,7 @@
  * 手机直接连 archive.org / Jamendo / LRCLIB（都支持跨域），不需要 PC。
  * 下载的歌存在 Cache Storage，离线可播；歌曲信息通过 Media Session 交给系统，CarPlay / 锁屏可以显示和控制。
  */
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const TRACK_CACHE = 'cy-tracks-v1';
 
 /* ---------------- 工具 ---------------- */
@@ -65,6 +65,7 @@ const saveLib = () => save('cy.lib', lib);
 /* ---------------- 音源 ---------------- */
 const SOURCES = [
   { id: 'radio', name: '电台', ph: '搜电台名，如 音乐之声、动感101、Jazz' },
+  { id: 'custom', name: '我的来源', ph: '粘贴网址，点键盘上的「搜索」添加' },
   { id: 'lma', name: '现场录音', ph: '搜乐队，如 John Mayer、Grateful Dead', q: 'collection:etree',
     note: 'Live Music Archive：乐队允许录音并非商业交换' },
   { id: 'netlabels', name: '独立厂牌', ph: '搜艺人 / 专辑 / 风格', q: 'collection:netlabels', note: 'Creative Commons 授权' },
@@ -326,10 +327,18 @@ async function runDownloads() {
   estimateStorage();
 }
 
+// 自己添加的来源：先直接下；对方不允许网页下载时，在家由电脑中转
+async function cuFetch(t) {
+  try { return await fetch(t.url); } catch (e) {
+    if (!pc.token) throw new Error('对方网站不允许网页下载，只能在线听（和电脑配对后可以由电脑中转）');
+    try { return await pcFetch('/api/custom/file?url=' + enc(t.url), {}, 120000); } catch { throw new Error('对方网站不允许网页下载，要在家连着电脑时下载'); }
+  }
+}
+
 async function downloadOne(t) {
   let res;
   try {
-    res = t.pc ? await pcFetch(`/api/file/${t.pcId}?fmt=${t.fmt}`, {}, 120000) : await fetch(t.url);
+    res = t.pc ? await pcFetch(`/api/file/${t.pcId}?fmt=${t.fmt}`, {}, 120000) : t.custom ? await cuFetch(t) : await fetch(t.url);
   } catch (e) {
     throw new Error(t.pc ? '连不上电脑（要在家里的 Wi-Fi 下）' : e.message);
   }
@@ -341,7 +350,7 @@ async function downloadOne(t) {
     if (total) DL.prog[t.url] = got / total;
     if (Date.now() - last > 400) { last = Date.now(); refreshDownloadUI(); }
   };
-  const headers = { 'Content-Type': t.pc ? (res.headers.get('Content-Type') || mimeOf(t.url)) : mimeOf(t.url) };
+  const headers = { 'Content-Type': t.pc || t.custom ? (res.headers.get('Content-Type') || mimeOf(t.url)) : mimeOf(t.url) };
   const cache = await caches.open(TRACK_CACHE);
   if (res.body && typeof TransformStream !== 'undefined') {
     // 边下边写进缓存，不把整首歌攒在内存里
@@ -935,6 +944,249 @@ async function pcLyrics(t) {
   return null;
 }
 
+/* ---------------- 我的来源（自己粘贴的网址） ----------------
+ * 手机先自己读；对方网站不允许网页直接读（没有 CORS）时，在家可以让配对的电脑代读。
+ * 列表存 localStorage，解析出来的节目存 Cache Storage，没网也能看到上次的列表。 */
+const CU = { list: load('cy.custom', []), open: null, busy: '' };
+const CU_KIND = { stream: '直播流', audio: '音频', playlist: '播放列表', podcast: '播客' };
+const CU_CACHE = 'cy-custom-v1', CU_EXT = /\.(mp3|m4a|m4b|aac|flac|ogg|oga|opus|wav)$/i;
+const cuKey = id => new URL(`custom/${id}`, location.href).href;
+const https = u => (u || '').replace(/^http:\/\//i, 'https://'); // iPhone 不让 https 页面放 http 的声音，大多数网站两种都支持
+const urlPath = u => { try { return new URL(u).pathname; } catch { return ''; } };
+const urlName = u => { let n = urlPath(u).split('/').pop().replace(/\.\w+$/, ''); try { n = decodeURIComponent(n); } catch { /* 忽略 */ } return n || new URL(u).hostname; };
+
+function cuItem(url, title, more = {}) {
+  url = https(url);
+  const ext = (urlPath(url).match(CU_EXT) || [])[1]?.toLowerCase() || '';
+  const codec = { mp3: 'MP3', flac: 'FLAC', wav: 'WAV', ogg: 'OGG', oga: 'OGG', opus: 'OPUS' }[ext] || (ext ? 'AAC' : '');
+  const t = { artist: '', album: '', cover: '', duration: 0, live: false, codec, lossless: codec === 'FLAC' || codec === 'WAV', ...more, url, title: title || urlName(url), custom: true };
+  t.cover = https(t.cover);
+  return t;
+}
+function cuSeconds(v) { const s = String(v || '').trim().split(':').reduce((a, p) => a * 60 + parseFloat(p), 0); return isFinite(s) ? s : 0; }
+
+function cuParse(text, base) {
+  const one = (kind, t) => ({ kind, name: t.title, author: '', cover: '', items: [t] });
+  const abs = u => { try { return new URL(u, base).href; } catch { return ''; } };
+  const head = text.trimStart().slice(0, 2000);
+  if (/^#EXTM3U/.test(head) || /\.m3u8?$/i.test(urlPath(base))) {
+    if (text.includes('#EXT-X-')) return one('stream', cuItem(base, '', { live: true }));
+    const items = []; let m = {};
+    for (const line of text.split(/\r?\n/).map(x => x.trim())) {
+      const x = line.match(/^#EXTINF:\s*(-?[\d.]+)((?:\s+[\w-]+="[^"]*")*)\s*,(.*)/);
+      if (x) m = { title: x[3].trim(), duration: Math.max(0, +x[1] || 0), cover: (x[2].match(/tvg-logo="([^"]*)"/) || [])[1] || '' };
+      else if (line && line[0] !== '#') {
+        const u = abs(line);
+        if (/^https?:/.test(u)) items.push(cuItem(u, m.title, { duration: m.duration || 0, cover: m.cover || '', live: !CU_EXT.test(urlPath(u)) && !m.duration }));
+        m = {};
+      }
+    }
+    if (!items.length) throw new Error('播放列表是空的');
+    return { kind: 'playlist', name: urlName(base), author: '', cover: '', items: items.slice(0, 500) };
+  }
+  if (/^\[playlist\]/i.test(head)) {
+    const kv = {};
+    for (const m of text.matchAll(/^\s*((?:File|Title|Length)\d+)\s*=\s*(.*?)\s*$/gim)) kv[m[1].toLowerCase()] = m[2];
+    const items = Object.keys(kv).filter(k => k.startsWith('file')).sort((a, b) => a.slice(4) - b.slice(4)).map(k => {
+      const u = abs(kv[k]), n = k.slice(4), d = Math.max(0, +kv['length' + n] || 0);
+      return cuItem(u, kv['title' + n], { duration: d, live: !CU_EXT.test(urlPath(u)) && !d });
+    }).filter(t => /^https:/.test(t.url));
+    if (!items.length) throw new Error('播放列表是空的');
+    return { kind: 'playlist', name: urlName(base), author: '', cover: '', items: items.slice(0, 500) };
+  }
+  if (/<(rss|feed)[\s>]/.test(head)) {
+    const doc = new DOMParser().parseFromString(text, 'text/xml');
+    if (doc.querySelector('parsererror')) throw new Error('RSS 格式有错误，读不了');
+    const kid = (el, name) => [...(el?.children || [])].find(c => c.nodeName.toLowerCase() === name);
+    const val = (el, name) => kid(el, name)?.textContent.trim() || '';
+    const ch = doc.querySelector('channel') || doc.documentElement;
+    const cover = kid(ch, 'itunes:image')?.getAttribute('href') || val(kid(ch, 'image'), 'url');
+    const name = val(ch, 'title') || urlName(base);
+    const items = [];
+    for (const it of doc.querySelectorAll('item, entry')) {
+      const e = kid(it, 'enclosure') || [...it.children].find(c => c.nodeName === 'link' && c.getAttribute('rel') === 'enclosure');
+      const u = e && abs((e.getAttribute('url') || e.getAttribute('href') || '').trim());
+      if (!u || !((e.getAttribute('type') || 'audio').startsWith('audio') || CU_EXT.test(urlPath(u)))) continue;
+      const d = new Date(val(it, 'pubdate') || val(it, 'updated'));
+      items.push(cuItem(u, val(it, 'title'), { artist: name, album: name, cover: kid(it, 'itunes:image')?.getAttribute('href') || cover,
+        duration: cuSeconds(val(it, 'itunes:duration')), size: +e.getAttribute('length') || 0, date: isNaN(d) ? '' : d.toISOString().slice(0, 10), talk: true }));
+      if (items.length >= 500) break;
+    }
+    if (!items.length) throw new Error('这个 RSS 里没有音频节目');
+    return { kind: 'podcast', name, author: val(ch, 'itunes:author'), cover: https(cover), items };
+  }
+  return null;
+}
+
+// 直接让播放器试一下：很多电台流不许网页读取内容，但可以播放
+function cuProbe(url) {
+  return new Promise(ok => {
+    const a = new Audio(); let timer;
+    const end = r => { clearTimeout(timer); a.onloadedmetadata = a.onerror = null; a.removeAttribute('src'); a.load(); ok(r); };
+    timer = setTimeout(() => end(null), 9000);
+    a.preload = 'metadata'; a.muted = true;
+    a.onloadedmetadata = () => end({ live: !isFinite(a.duration), duration: isFinite(a.duration) ? a.duration : 0 });
+    a.onerror = () => end(null);
+    a.src = url;
+  });
+}
+
+async function cuResolve(raw) {
+  let url = raw.trim();
+  if (!url.includes('://')) url = 'https://' + url;
+  if (!/^https?:\/\/[^/]/i.test(url)) throw new Error('网址要以 https:// 开头');
+  url = https(url);
+  const apple = url.match(/^https:\/\/podcasts\.apple\.com\/.*?\/id(\d+)/);
+  let why = '';
+  if (apple) {
+    const j = await getJSON('https://itunes.apple.com/lookup?id=' + apple[1]).catch(() => null);
+    if (j) { url = https(j.results?.[0]?.feedUrl || ''); if (!url) throw new Error('这个 Apple 播客没有公开的 RSS（可能是付费或独占节目）'); }
+  }
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 12000);
+  let page = false;
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    const ct = (r.headers.get('Content-Type') || '').toLowerCase();
+    if (!r.ok) why = `对方网站返回 ${r.status}`;
+    else if (/^(audio\/(?!.*(mpegurl|scpls))|application\/ogg|application\/octet-stream|video\/)/.test(ct)) ctl.abort();
+    else {
+      const res = cuParse(await r.text(), r.url || url);
+      if (res) return { url, ...res };
+      page = true;
+    }
+  } catch (e) { if (e.name !== 'AbortError' && e.name !== 'TypeError') throw e; }
+  finally { clearTimeout(timer); }
+  if (!page) { // 有的电台拒绝网页读取（403）但可以播放，所以出错也试一下
+    const p = await cuProbe(url);
+    if (p) { const t = cuItem(url, '', p); return { url, kind: p.live ? 'stream' : 'audio', name: t.title, author: '', cover: '', items: [t] }; }
+  }
+  if (pc.token) { // 让电脑代读
+    let r = null;
+    try { r = await pcFetch('/api/custom/resolve?url=' + enc(url), {}, 25000); } catch { /* 不在家 */ }
+    if (r) {
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && (j.kind === 'stream' || j.kind === 'audio')) throw new Error('这个音频在手机上放不了（对方不允许网页播放，或格式不支持），可以在电脑上的澄音里添加');
+      if (r.ok) return { ...j, url, cover: https(j.cover), items: j.items.map(({ src, url: u, title, ...m }) => cuItem(u, title, m)) };
+      if (j.error && r.status !== 401 && r.status !== 404) throw new Error(j.error);
+    }
+  }
+  if (page) throw new Error('这是一个网页，不是音频。请粘贴音频直链、电台流、M3U / PLS 列表或播客 RSS 的地址');
+  throw new Error(why || '读不了这个网址：可能不允许手机直接读取。在家连着电脑（澄音开着、已配对）时再加一次');
+}
+
+const cuId = u => hashName(u);
+async function cuStore(id, res) { try { await (await caches.open(CU_CACHE)).put(cuKey(id), new Response(JSON.stringify(res))); } catch { /* 存不下就算了 */ } }
+async function cuCached(id) { try { const r = await (await caches.open(CU_CACHE)).match(cuKey(id)); return r ? await r.json() : null; } catch { return null; } }
+function cuPut(res) {
+  const id = cuId(res.url);
+  const old = CU.list.find(s => s.id === id);
+  const src = { id, url: res.url, name: old?.name || res.name, kind: res.kind, author: res.author, cover: res.cover, count: res.items.length, at: Date.now() };
+  if (old) Object.assign(old, src); else CU.list.unshift(src);
+  save('cy.custom', CU.list);
+  return src;
+}
+async function cuAdd(raw) {
+  if (!raw.trim() || CU.busy) return false;
+  CU.busy = '正在识别…'; drawCustom();
+  let ok = false;
+  try {
+    const res = await cuResolve(raw), src = cuPut(res);
+    await cuStore(src.id, res);
+    toast(`已添加：${src.name}（${CU_KIND[src.kind]}）`); ok = true;
+  } catch (e) { toast(e.message, true); }
+  CU.busy = ''; drawCustom();
+  return ok;
+}
+async function cuFromPc() {
+  if (CU.busy) return;
+  CU.busy = '正在读取电脑上的来源…'; drawCustom();
+  let n = 0, bad = 0;
+  try {
+    const r = await pcFetch('/api/custom');
+    if (!r.ok) throw new Error(r.status === 404 ? '电脑上的澄音要先更新重启' : '电脑拒绝了请求，可能要重新配对');
+    for (const s of (await r.json()).sources) {
+      if (CU.list.some(x => x.id === cuId(https(s.url)))) continue;
+      try { const res = await cuResolve(s.url), src = cuPut({ ...res, name: s.name }); await cuStore(src.id, res); n++; } catch { bad++; }
+    }
+    toast(`从电脑加了 ${n} 个来源${bad ? `，${bad} 个手机放不了` : ''}`);
+  } catch (e) { toast(e instanceof TypeError || e.name === 'AbortError' ? '连不上电脑，要在家里的 Wi-Fi 下' : e.message, true); }
+  CU.busy = ''; drawCustom();
+}
+async function cuFresh(s) { // 重新读一遍并存起来
+  const f = await cuResolve(s.url);
+  cuPut({ ...f, url: s.url });
+  await cuStore(s.id, f);
+  return f.items;
+}
+async function cuOpen(s, force) {
+  const one = items => { if (items.length === 1 && (s.kind === 'stream' || s.kind === 'audio')) items[0].title = s.name; return items; };
+  const hit = await cuCached(s.id);
+  if (hit && !force) { // 先马上显示存好的（车上信号差也不用等），播客超过 1 小时没更新就在后台更新
+    if (s.kind === 'podcast' && !settings.offlineOnly && Date.now() - (s.at || 0) > 3600e3) {
+      cuFresh(s).then(items => { if (CU.open?.s === s && items[0].url !== CU.open.items[0].url) { CU.open.items = items; drawCustom(); } }).catch(() => {});
+    }
+    return one(hit.items);
+  }
+  if (settings.offlineOnly) { toast('设置里开了"只播已下载"，没有联网更新', true); return hit ? one(hit.items) : null; }
+  CU.busy = '正在读取…'; drawCustom();
+  let items = null;
+  try { items = await cuFresh(s); } catch (e) { toast(e.message, true); items = hit?.items || null; }
+  CU.busy = ''; drawCustom();
+  return items && one(items);
+}
+function cuDownload(s, t) {
+  const key = 'cu:' + s.id, old = lib.albums[key]?.tracks || [];
+  const tracks = old.some(x => x.url === t.url) ? old : [...old, t];
+  queueDownload({ key, title: s.name, artist: s.author || CU_KIND[s.kind], cover: s.cover || t.cover, note: '自己添加的来源', tracks }, [t]);
+}
+function drawCustom() {
+  const el = $('#res'); if (!el || S.tab !== 'discover' || S.d.src !== 'custom' || S.stack.length) return;
+  if (CU.busy) { el.innerHTML = `<div class="spinner"></div><p class="sub" style="text-align:center">${CU.busy}</p>`; el.onclick = null; return; }
+  if (CU.open) {
+    const { s, items } = CU.open;
+    el.innerHTML = `<div class="actions" style="margin-top:0"><button class="btn" id="cuBack">${IC.back}返回</button><button class="btn" id="cuRef">刷新</button></div>
+      <h2 style="margin:4px 2px 0;font-size:19px">${esc(s.name)}</h2><p class="sub" style="margin:4px 2px 8px">${CU_KIND[s.kind]} · ${items.length} 条</p>
+      <div class="stations">${items.map((t, i) => `<div class="st-row" data-i="${i}" data-url="${esc(t.url)}">
+        <div class="tt"><b>${esc(t.title)}</b><small>${stationTag(t)}${esc([t.date, t.live ? '直播' : t.duration ? fmtTime(t.duration) : ''].filter(Boolean).join(' · '))} <span class="st"></span></small></div>
+        ${t.live ? '' : `<button class="fav" data-dl="${i}" aria-label="下载" style="font-size:20px">${IC.download}</button>`}</div>`).join('')}</div>`;
+    $('#cuBack').onclick = () => { CU.open = null; drawCustom(); };
+    $('#cuRef').onclick = async () => { const it = await cuOpen(s, true); if (it) CU.open = { s, items: it }; drawCustom(); };
+    el.onclick = e => {
+      const d = e.target.closest('[data-dl]');
+      if (d) return cuDownload(s, items[+d.dataset.dl]);
+      const r = e.target.closest('.st-row'); if (r) playTracks(items, +r.dataset.i);
+    };
+    return markRows();
+  }
+  const fromPc = pc.token ? '<button class="btn" id="cuPc">从电脑取来源</button>' : '';
+  el.innerHTML = (CU.list.length ? `<div class="stations">${CU.list.map((s, i) => `<div class="st-row" data-i="${i}">
+      <div class="st-ic"><span class="ph">${IC.note}</span>${s.cover ? `<img src="${esc(s.cover)}" onerror="this.remove()" loading="lazy">` : ''}</div>
+      <div class="tt"><b>${esc(s.name)}</b><small><span class="tag lossy">${CU_KIND[s.kind]}</span>${s.count > 1 ? s.count + ' 条' : esc(new URL(s.url).hostname)}</small></div>
+      <button class="fav" data-more="${i}" aria-label="改名或删除">⋯</button></div>`).join('')}</div>`
+    : '<div class="empty" style="padding:30px 12px"><b>还没有添加来源</b>在上面粘贴网址，点键盘上的「搜索 / 前往」<br>支持音频直链、电台流、M3U / PLS 播放列表、播客 RSS、Apple 播客链接</div>')
+    + `<div class="actions">${fromPc}</div>`;
+  const b = $('#cuPc'); if (b) b.onclick = cuFromPc;
+  el.onclick = async e => {
+    const row = e.target.closest('.st-row'); if (!row) return;
+    const s = CU.list[+row.dataset.i];
+    if (e.target.closest('[data-more]')) {
+      const name = prompt('改名；清空后点确定就是删除这个来源', s.name);
+      if (name === null) return;
+      if (name.trim()) s.name = name.trim().slice(0, 80);
+      else if (confirm(`删除来源「${s.name}」？已经下载的还在「已下载」里。`)) {
+        CU.list.splice(CU.list.indexOf(s), 1);
+        caches.open(CU_CACHE).then(c => c.delete(cuKey(s.id))).catch(() => {});
+      }
+      save('cy.custom', CU.list); return drawCustom();
+    }
+    const single = s.kind === 'stream' || s.kind === 'audio';
+    if (single) unlock(); // 趁还在点击手势里解锁播放器
+    const items = await cuOpen(s); if (!items) return;
+    if (single) { drawCustom(); return playTracks(items, 0); }
+    CU.open = { s, items }; drawCustom();
+  };
+}
+
 /* ---------------- 页面 ---------------- */
 const S = {
   tab: 'discover',
@@ -979,9 +1231,9 @@ function renderDiscover(v) {
   const d = S.d, src = SOURCES.find(s => s.id === d.src);
   v.innerHTML = `
     <div class="chips">${SOURCES.map(s => `<button class="chip ${s.id === d.src ? 'on' : ''}" data-src="${s.id}">${s.name}</button>`).join('')}</div>
-    <div class="search">${IC.search}<input id="q" type="search" enterkeyhint="search" placeholder="${esc(src.ph)}" value="${esc(d.src === 'jamendo' ? S.jam.q : d.src === 'radio' ? S.radio.q : d.q)}"></div>
+    <div class="search">${IC.search}<input id="q" type="search" enterkeyhint="search" placeholder="${esc(src.ph)}" autocapitalize="off" autocorrect="off" value="${esc(d.src === 'custom' ? '' : d.src === 'jamendo' ? S.jam.q : d.src === 'radio' ? S.radio.q : d.q)}"></div>
     ${d.src === 'radio' ? `<div class="chips sub-chips">${RADIO_CATS.map(c => `<button class="chip ${c.id === S.radio.cat && !S.radio.q ? 'on' : ''}" data-cat="${c.id}">${c.name}</button>`).join('')}</div>` : ''}
-    ${d.src !== 'jamendo' && d.src !== 'radio' ? `<div class="opts">
+    ${d.src !== 'jamendo' && d.src !== 'radio' && d.src !== 'custom' ? `<div class="opts">
       <select id="sort"><option value="downloads">最热门</option><option value="date">最新</option><option value="rating">评分最高</option></select>
       <label class="toggle"><input type="checkbox" id="hr" ${d.hires ? 'checked' : ''}>只看 24bit</label></div>` : ''}
     <div id="res"></div>`;
@@ -990,10 +1242,12 @@ function renderDiscover(v) {
   q.onkeydown = e => {
     if (e.key !== 'Enter') return;
     q.blur();
+    if (d.src === 'custom') { cuAdd(q.value).then(ok => { if (ok) q.value = ''; }); return; }
     if (d.src === 'jamendo') { S.jam.q = q.value.trim(); loadJam(true); }
     else if (d.src === 'radio') { S.radio.q = q.value.trim(); renderDiscover(v); loadRadio(); }
     else { d.q = q.value.trim(); loadIA(true); }
   };
+  if (d.src === 'custom') return drawCustom();
   if (d.src === 'radio') {
     $$('.chip[data-cat]', v).forEach(c => c.onclick = () => { S.radio.cat = c.dataset.cat; S.radio.q = ''; renderDiscover(v); loadRadio(); });
     if (!S.radio.list.length && !S.radio.err) loadRadio(); else drawRadio();
@@ -1434,6 +1688,7 @@ async function updateLyricsView(force) {
   if (S.lyr.key === t.url) return;
   S.lyr = { key: t.url, lines: [], plain: '', cur: -1 };
   if (t.live) { el.innerHTML = '<div class="none">电台直播没有歌词</div>'; return; }
+  if (t.talk) { el.innerHTML = '<div class="none">播客没有歌词</div>'; return; }
   el.innerHTML = '<div class="none">正在找歌词…</div>';
   const r = await lrclib(t);
   if (S.lyr.key !== t.url) return;
